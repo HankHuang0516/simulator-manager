@@ -25,6 +25,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from sim_manager import cli, crashes  # noqa: E402
+from sim_manager.core import Manager  # noqa: E402
 
 UDID = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'
 OTHER = '11111111-2222-4333-8444-555555555555'
@@ -266,6 +267,32 @@ class During(unittest.TestCase):
         self.assertEqual(self.during([lease(self.t0, self.end)], started=self.end + LAG - .1), [])
         self.assertEqual(self.sleeps, 2)
 
+    def test_an_interrupt_during_the_wait_keeps_what_was_already_found(self):
+        write_report(self.dir, self.t0 + 10, name='SpringBoard-first.ips')
+
+        def interrupted(seconds):
+            raise KeyboardInterrupt
+
+        with mock.patch.object(crashes, 'springboard_started', return_value=self.end - 3):
+            try:
+                found = crashes.during([lease(self.t0, self.end)], directory=self.dir, sleep=interrupted,
+                                       clock=self.clock)
+            except KeyboardInterrupt:
+                self.fail('the interrupt escaped, so what was already found is lost')
+        self.assertEqual([Path(r['path']).name for r in found], ['SpringBoard-first.ips'])
+
+    def test_without_waiting_it_reads_what_is_on_disk_and_returns(self):
+        write_report(self.dir, self.t0 + 10)
+        with mock.patch.object(crashes, 'springboard_started', side_effect=AssertionError('only needed to wait')):
+            found = crashes.during([lease(self.t0, self.end)], directory=self.dir, sleep=self.sleep,
+                                   clock=self.clock, wait=False)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(self.sleeps, 0)
+
+    def test_the_documented_limits(self):
+        # The README and the usage reference quote these figures.
+        self.assertEqual((crashes.CAPTURE_LAG_SECONDS, crashes.REPORT_DELAY_SECONDS), (2, 20))
+
     def test_each_device_of_a_group_uses_its_own_report(self):
         write_report(self.dir, self.t0 + 20, udid=OTHER, name='SpringBoard-b.ips')
         found = self.during([lease(self.t0, self.end, UDID, resource_id='ios-a'),
@@ -301,6 +328,31 @@ class Wording(unittest.TestCase):
         self.assertEqual(crashes.notice([]), [])
 
 
+class PreviousRelease(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.execute('CREATE TABLE events(time REAL, event TEXT, resource TEXT)')
+        self.db.executemany('INSERT INTO events VALUES(?,?,?)', [
+            (100, 'released', 'ios-a'), (150, 'acquired', 'ios-a'), (160, 'stale-reaped', 'ios-a'),
+            (170, 'released', 'ios-b'), (180, 'simulator-crash', 'ios-a'), (300, 'released', 'ios-a')])
+
+    def previous(self, resource_id, created):
+        return cli.previous_release(mock.Mock(db=self.db), {'resource_id': resource_id, 'created': created})
+
+    def test_it_is_the_last_release_of_that_device_before_the_lease(self):
+        self.assertEqual(self.previous('ios-a', 120), 100)
+        # A reaped lease counts. Another device's release, later releases and other events do not.
+        self.assertEqual(self.previous('ios-a', 200), 160)
+        self.assertEqual(self.previous('ios-b', 200), 170)
+        self.assertIsNone(self.previous('ios-a', 50))
+        self.assertIsNone(self.previous('ios-c', 200))
+
+    def test_a_failing_lookup_means_unknown(self):
+        self.db.execute('DROP TABLE events')
+        self.assertIsNone(self.previous('ios-a', 200))
+
+
 class Scheduler(unittest.TestCase):
     """A throwaway scheduler state with one iOS device and one GUI lane."""
 
@@ -312,14 +364,26 @@ class Scheduler(unittest.TestCase):
         for folder in (self.state, self.reports, self.project):
             folder.mkdir()
         self.config = self.base / 'config.json'
-        self.config.write_text(json.dumps({
-            'version': 1, 'global_capacity': 2, 'lease_seconds': 30, 'poll_seconds': .05, 'mode': 'traditional',
-            'monitor': {'daemon': False},
-            'pools': {'ios': {'capacity': 1, 'resources': [{'id': 'ios-test', 'kind': 'ios', 'udid': UDID}]},
-                      'gui': {'capacity': 1, 'resources': [{'id': 'gui-test', 'kind': 'generic'}]}}}))
+        self.write_config({'ios': {'capacity': 1, 'resources': [{'id': 'ios-test', 'kind': 'ios', 'udid': UDID}]},
+                           'gui': {'capacity': 1, 'resources': [{'id': 'gui-test', 'kind': 'generic'}]}})
+        # These tests are about the crash notice, not about the host this suite runs on: admission
+        # must not depend on its memory, load or disk. The other scheduler tests do the same.
+        manager = Manager(self.state, self.config)
+        with manager.transaction():
+            manager.db.execute("INSERT OR REPLACE INTO meta VALUES('controller',?)",
+                               (json.dumps({'stage': 3, 'pressure': 'healthy', 'sampled_at': time.time() + 3600}),))
+        manager.close()
         # A command that "crashes SpringBoard": it writes a report captured at that moment.
         self.crash = [sys.executable, str(Path(__file__).resolve()), '--write-report', str(self.reports), UDID]
         self.task = ('--session', 'task', '--project', str(self.project), '--timeout', '5')
+
+    def write_config(self, pools):
+        self.config.write_text(json.dumps({
+            'version': 1, 'global_capacity': 2, 'lease_seconds': 30, 'poll_seconds': .05, 'mode': 'traditional',
+            'monitor': {'daemon': False, 'sample_seconds': 1000, 'high_load_ratio': 1000, 'critical_load_ratio': 2000,
+                        'low_memory_percent': .01, 'critical_memory_percent': .001,
+                        'low_disk_gib': .001, 'critical_disk_gib': .0001},
+            'pools': pools}))
 
     def env(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith('SIM_MANAGER_')}
@@ -404,6 +468,15 @@ class CommandLine(Scheduler):
         self.assertLess(done.stderr.index('rejoining the FIFO queue'), done.stderr.index(NOTICE))
         self.assertEqual(len(self.events()), 1)
 
+    def test_every_device_of_a_group_is_checked(self):
+        self.write_config({'ios': {'capacity': 2, 'resources': [{'id': 'ios-a', 'kind': 'ios', 'udid': UDID},
+                                                                {'id': 'ios-b', 'kind': 'ios', 'udid': OTHER}]}})
+        done = self.run_pool('ios', [*self.crash[:-1], OTHER], '--json', '--count', '2')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertEqual((result['count'], [crash['resource_id'] for crash in result['simulator_crashes']]),
+                         (2, ['ios-b']))
+
     def test_a_lease_that_is_not_an_ios_device_is_not_checked(self):
         done = self.run_pool('gui', self.crash, '--json')
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -428,14 +501,6 @@ class CommandLine(Scheduler):
             done = self.run_pool('ios', self.crash, '--json', stdout=subprocess.PIPE, stderr=writer)
         finally:
             os.close(writer)
-        self.assertEqual(done.returncode, 0)
-        self.assertEqual(len(json.loads(done.stdout)['simulator_crashes']), 1)
-
-    def test_without_any_stderr_the_notice_stays_out_of_the_result(self):
-        argv = [sys.executable, str(ROOT / 'bin/sim-manager'),
-                *self.argv('run', 'ios', *self.task, '--json', command=self.crash)]
-        done = subprocess.run(['sh', '-c', 'exec "$@" 2>&-', 'sh', *argv], stdout=subprocess.PIPE, text=True,
-                              timeout=120, env=self.env())
         self.assertEqual(done.returncode, 0)
         self.assertEqual(len(json.loads(done.stdout)['simulator_crashes']), 1)
 
@@ -506,6 +571,18 @@ class InsideTheCommandLine(Scheduler):
         self.assertLessEqual(manual_lease['previous_release'], manual_lease['created'])
         self.assertLessEqual(manual_lease['created'], manual_lease['ended'])
 
+    def test_a_run_asks_for_the_previous_release_while_it_holds_the_lease(self):
+        # The event log keeps only recent entries, so the answer must not wait until the check.
+        held, real = [], cli.previous_release
+
+        def asked(manager, lease):
+            held.append(self.leases_now())
+            return real(manager, lease)
+
+        with mock.patch.object(cli, 'previous_release', side_effect=asked):
+            code, _, _ = self.main('run', 'ios', *self.task, '--json', command=['true'])
+        self.assertEqual((code, held), (0, [1]))
+
     def test_repeated_attempts_are_checked_once_after_the_last_one(self):
         checks = []
         with mock.patch.object(crashes, 'during', side_effect=lambda leases, **_: checks.append(leases) or []):
@@ -513,6 +590,53 @@ class InsideTheCommandLine(Scheduler):
                                      command=['sh', '-c', 'exit 75'])
         self.assertEqual((code, json.loads(out)['requeues']), (75, 1))
         self.assertEqual([len(leases) for leases in checks], [2])
+
+    def test_without_any_stderr_the_notice_stays_out_of_the_result(self):
+        # A process started with stderr closed has sys.stderr set to None, and print() would then use stdout.
+        with open(self.base / 'stdout', 'w+') as out:
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, 'stderr', None):
+                cli.say(['sim-manager: ' + NOTICE])
+            out.seek(0)
+            self.assertEqual(out.read(), '')
+
+    def test_a_yielded_attempt_is_still_reported_when_the_next_one_never_starts(self):
+        real_acquire, real_during, acquired, waited = cli.Manager.acquire, crashes.during, [], []
+
+        def acquire(manager, *args, **options):
+            acquired.append(args)
+            if len(acquired) > 1:
+                raise cli.ManagerError('Timed out in the queue')
+            return real_acquire(manager, *args, **options)
+
+        def during(leases, **options):
+            waited.append(options.get('wait', True))
+            return real_during(leases, **options)
+
+        with mock.patch.object(cli.Manager, 'acquire', acquire), \
+                mock.patch.object(crashes, 'during', side_effect=during):
+            code, out, err = self.main('run', 'ios', *self.task, '--json', '--requeue-on-yield', '--max-requeues', '1',
+                                       command=['sh', '-c', shlex.join(self.crash) + '; exit 75'])
+        self.assertNotEqual(code, 0)
+        self.assertIn('Timed out in the queue', json.loads(out)['error'])
+        self.assertIn(NOTICE, err)
+        self.assertEqual(waited, [False])
+        self.assertEqual(self.leases_now(), 0)
+
+    def test_interrupted_work_is_still_checked_without_waiting(self):
+        def interrupted(*args, **options):
+            write_report(self.reports, time.time())
+            raise KeyboardInterrupt
+
+        with mock.patch.object(cli, 'execute', side_effect=interrupted):
+            code, _, err = self.main('run', 'ios', *self.task, '--json', command=['true'])
+        self.assertEqual(code, 130)
+        self.assertIn(NOTICE, err)
+        self.assertEqual(self.leases_now(), 0)
+
+    def test_an_interrupt_while_printing_keeps_the_crash_in_the_result(self):
+        with mock.patch.object(cli, 'say', side_effect=KeyboardInterrupt):
+            code, out, _ = self.main('run', 'ios', *self.task, '--json', command=self.crash)
+        self.assertEqual((code, len(json.loads(out)['simulator_crashes'])), (0, 1))
 
     def test_an_interrupt_during_the_check_still_returns_the_result(self):
         with mock.patch.object(crashes, 'during', side_effect=KeyboardInterrupt):

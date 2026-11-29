@@ -144,7 +144,7 @@ def springboard_started(udid, listing=None):
     return None
 
 
-def during(leases, directory=None, sleep=time.sleep, clock=time.time):
+def during(leases, directory=None, sleep=time.sleep, clock=time.time, wait=True):
     """Crash reports captured on the iOS devices of these leases while they were held.
 
     Each lease is a result of Manager.acquire with two additions: 'ended', the
@@ -156,6 +156,7 @@ def during(leases, directory=None, sleep=time.sleep, clock=time.time):
     SpringBoard on one of the devices started around the time it was held and
     no report explains that yet, or a report is still incomplete, this waits
     for macOS, at most REPORT_DELAY_SECONDS after the event in question.
+    Without `wait`, or once interrupted, it returns what is already on disk.
     """
     now = clock()
     held = {}
@@ -186,10 +187,6 @@ def during(leases, directory=None, sleep=time.sleep, clock=time.time):
         return found
 
     restarts = {}
-    for udid, spans in held.items():
-        started = springboard_started(udid)
-        if started is not None and any(start - COARSE_SECONDS <= started <= end for start, end, _ in spans):
-            restarts[udid] = started
 
     def outstanding(reports):
         """The latest time worth waiting until, or None when nothing more is expected."""
@@ -199,13 +196,20 @@ def during(leases, directory=None, sleep=time.sleep, clock=time.time):
         return max(waits) if waits else None
 
     reports = look()
-    # A restart with no report may also be a boot or a deliberate relaunch, so the wait is bounded.
-    for _ in range(int(REPORT_DELAY_SECONDS / POLL_SECONDS) + 1):
-        deadline = outstanding(reports)
-        if deadline is None or clock() >= deadline:
-            break
-        sleep(POLL_SECONDS)
-        reports = look()
+    try:
+        for udid, spans in held.items() if wait else ():
+            started = springboard_started(udid)
+            if started is not None and any(start - COARSE_SECONDS <= started <= end for start, end, _ in spans):
+                restarts[udid] = started
+        # A restart with no report may also be a boot or a deliberate relaunch, so the wait is bounded.
+        for _ in range(int(REPORT_DELAY_SECONDS / POLL_SECONDS) + 1 if wait else 0):
+            deadline = outstanding(reports)
+            if deadline is None or clock() >= deadline:
+                break
+            sleep(POLL_SECONDS)
+            reports = look()
+    except KeyboardInterrupt:
+        pass  # Asked to stop: say what is already known instead of waiting for more.
     return mine(reports)
 
 
