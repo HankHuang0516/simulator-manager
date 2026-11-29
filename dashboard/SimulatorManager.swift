@@ -312,7 +312,7 @@ func operationName(_ value: String?, _ zh: Bool) -> String {
 }
 func eventName(_ value: String, _ zh: Bool) -> String {
     if !zh { return value.replacingOccurrences(of:"-",with:" ").capitalized }
-    let names = ["queued":"加入排隊","acquired":"取得租約","released":"已釋放","idle-stopped":"閒置退役","mode-transition":"模式切換","session-enabled":"Task 已啟用","compliance-guidance":"使用指引"]
+    let names = ["queued":"加入排隊","acquired":"取得租約","released":"已釋放","idle-stopped":"閒置退役","mode-transition":"模式切換","session-enabled":"Task 已啟用","compliance-guidance":"使用指引","simulator-crash":"模擬器當機"]
     return names[value] ?? value.replacingOccurrences(of:"-",with:" ")
 }
 func guidanceText(_ finding: ComplianceFinding, _ zh: Bool) -> String {

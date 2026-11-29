@@ -58,6 +58,10 @@ sim-manager run android --count 2 --session '<task-id>' --project '/absolute/pro
 
 Manual `acquire` needs a verified long-lived owner PID and explicit `finally` release; the CLI's `--shell` exports one token for a single device or `SIM_MANAGER_TOKENS` for a group. A manual live-owner lease cannot be safely inferred complete, and strict deadline enforcement requires supervised `run`. Never kill a Codex task owner PID to reclaim a slot.
 
+## When the Simulator itself crashes
+
+After an iOS lease is released, the manager checks macOS crash reports for SpringBoard, the Simulator's home-screen process, on the leased device. If one was captured during the lease, the output ends with `sim-manager: SIMULATOR CRASH during this lease: …` and the report path. Through the MCP tool it is in `workload_output`, or in the error text of a failed run; the JSON result also gains `simulator_crashes`. A SpringBoard crash makes the system prompts it was showing disappear, so UI steps near that time can fail or time out for reasons unrelated to the app. Compare the failure time with the report and repeat the affected steps. Report an environment interruption, not an app defect, unless the repeat fails the same way without a crash. Do not shut down, erase or reboot the shared device in response.
+
 ## Pressure, recovery and visibility
 
 The watcher samples host memory pressure, normalized load and disk. In optional Dynamic mode, sustained pressure progresses Dynamic → Constrained → Draining → Traditional, with slower recovery. Active leases are not evicted. A private environment is never lent to another task; private idle retirement is manager-only. In default shared mode, bounded pool/global capacities and FIFO remain authoritative. Do not edit caps to bypass pressure.

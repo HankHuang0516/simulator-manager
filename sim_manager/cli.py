@@ -6,6 +6,7 @@ import shlex
 import signal
 import sqlite3
 import sys
+import time
 from .core import Manager, ManagerError, positive
 from .execution import execute, execute_group, validate_runtime_command
 from . import providers, __version__
@@ -116,6 +117,58 @@ def boot_command(m, token, timeout, fmt):
                    stdout=sys.stderr, stderr=sys.stderr)
 
 
+def say(lines):
+    """Print lines on stderr. A missing, closed or broken stderr must not change the run."""
+    if not lines or sys.stderr is None:
+        return  # With no stderr, print() would fall back to stdout and corrupt a JSON result.
+    try:
+        print('\n'.join(lines), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        try:
+            # Python flushes stderr again at exit. Point it at nothing so that cannot fail and set the exit status.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+        except (OSError, ValueError):
+            pass
+
+
+def previous_release(m, lease):
+    """When this lease's device was last released before the lease began, or None if unknown."""
+    try:
+        return m.db.execute("SELECT MAX(time) FROM events WHERE resource=? AND time<=? "
+                            "AND event IN ('released','stale-reaped')",
+                            (lease['resource_id'], lease['created'])).fetchone()[0]
+    except sqlite3.Error:
+        return None
+
+
+def simulator_crashes(m, leases):
+    """Tell the borrower if SpringBoard crashed on the iOS devices it has just released.
+
+    A test cannot see such a crash; it only sees a system prompt vanish or a step
+    time out. Each lease carries 'ended', the time its work stopped. Call this once,
+    after every lease is released and no work remains: it never raises, and an
+    interrupt only ends the check early, so the caller still reports its result.
+    """
+    records = []
+    try:
+        from . import crashes
+        held = [dict(lease, previous_release=previous_release(m, lease)) for lease in leases]
+        records = [crashes.describe(r) for r in crashes.during(held)]
+        lines = crashes.notice(records)
+    except (Exception, KeyboardInterrupt) as e:
+        records, lines = [], [f'sim-manager: SpringBoard crash check skipped ({type(e).__name__}: {e})']
+    try:
+        say(lines)
+        if records:
+            with m.transaction():
+                for r in records:
+                    m.event('simulator-crash', r['resource_id'], leases[0]['session'],
+                            r['process']+' '+Path(r['report']).name, leases[0]['project'], leases[0]['pool'])
+    except (Exception, KeyboardInterrupt):
+        pass  # The dashboard entry is a convenience.
+    return records
+
+
 def main(argv=None):
     os.umask(0o077)
     # Child workers must find this installation even from unrelated projects.
@@ -169,6 +222,7 @@ def main(argv=None):
             if m.config['mode']=='dynamic':
                 ensure(m)
             attempts = 0
+            held = []
             while True:
                 acquired = m.acquire(a.pool,a.session,a.project,os.getpid(),a.timeout,None,a.mode,a.budget_seconds,a.foreground,a.count)
                 leases = acquired['leases'] if 'leases' in acquired else [acquired]
@@ -197,17 +251,25 @@ def main(argv=None):
                         rc = runner(m,tokens if len(tokens)>1 else tokens[0],command,env,a.command_timeout,
                                     stdout=sys.stderr if a.format=='json' else None)
                 finally:
+                    ended = time.time()
                     for token in tokens:
                         m.release(token)
+                held += [dict(lease, ended=ended) for lease in leases]
                 if rc!=75 or not a.requeue_on_yield or attempts>=a.max_requeues:
                     break
                 attempts += 1
                 print('sim-manager: yielded safely; rejoining the FIFO queue',file=sys.stderr)
+            # Once, after the last attempt: an interrupt here cannot restart work, and the notice is printed last.
+            crashed = simulator_crashes(m, held)
             if a.format=='json':
-                output({'resource_id':leases[0]['resource_id'],
-                        'resource_ids':[lease['resource_id'] for lease in leases], 'count':len(leases),
-                        'exit_code':rc,'released':True,'requeues':attempts,
-                        'requeue_required':rc==75,'mode':leases[0]['mode']},a.format)
+                result = {'resource_id':leases[0]['resource_id'],
+                          'resource_ids':[lease['resource_id'] for lease in leases], 'count':len(leases),
+                          'exit_code':rc,'released':True,'requeues':attempts,
+                          'requeue_required':rc==75,'mode':leases[0]['mode']}
+                if crashed:
+                    # Present only when a crash was found, so an ordinary result keeps its exact shape.
+                    result['simulator_crashes'] = crashed
+                output(result,a.format)
             return rc
         elif a.action == '_create':
             from .dynamic import provision_environment
@@ -220,7 +282,16 @@ def main(argv=None):
             if not a.token:
                 raise ManagerError('Pass a lease token or set SIM_MANAGER_TOKEN')
             if a.action == 'release':
+                held = None
+                try:
+                    held = dict(m.lease_result(m.get_lease(a.token, True)), ended=time.time())
+                except Exception:
+                    pass  # Unknown or already released; release() reports that itself.
                 result = m.release(a.token)
+                if held and result.get('released'):
+                    crashed = simulator_crashes(m, [held])
+                    if crashed:
+                        result['simulator_crashes'] = crashed
             elif a.action == 'renew':
                 result = m.renew(a.token, a.lease_seconds)
             elif a.action == 'repair-android-target':
