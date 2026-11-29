@@ -233,6 +233,20 @@ Only evaluate `--shell` output. Tokens are private capabilities, never resource 
 | 130 | Interrupted manager |
 | Other | Child exit code; signals map to 128 + signal |
 
+### Simulator crash notice
+
+SpringBoard is the iOS Simulator's home-screen process. When it crashes during a UI test, the system prompts it was showing disappear, so the test fails or times out for a reason that looks unrelated. macOS writes a crash report, but nothing tells the task that ran the test. After `run` releases an iOS lease, and after a manual `release`, the manager therefore reads `~/Library/Logs/DiagnosticReports` for SpringBoard reports of the leased Simulator that were captured while the lease was held. For each one it:
+
+- prints `sim-manager: SIMULATOR CRASH during this lease: …` on stderr, with the report path and, when the crash is one it recognizes, what it is;
+- adds `simulator_crashes` to the JSON result: a list of `resource_id`, `process`, `captured`, `report`, `crashed_in` and `known_defect`;
+- records a `simulator-crash` event for the dashboard's Recent Activity.
+
+A result without a crash is unchanged: nothing is printed and the key is absent. Through the MCP Tool the notice arrives in `workload_output`, or in the error text when the command failed; when the manager itself fails, for example on a queue timeout, the bridge returns only the manager's error. With `--requeue-on-yield` the check runs once, after the last attempt, so the notice is the last thing printed. Treat UI failures near the reported time as an environment interruption: compare the times and repeat the affected steps before concluding anything about the app. Do not shut down, erase or reboot the shared device in response.
+
+A released device goes to the next borrower at once, so each report is given to one lease only: the one whose work was under way when the crash was captured. A capture time trails the crash itself by a fraction of a second. A lease therefore keeps reports captured up to 2 seconds after its work ended, and reports captured within 2 seconds of the previous borrower's release stay with that borrower.
+
+The check is read-only, runs after the lease is released and does not change a run's exit status. If the check itself fails, it prints one `SpringBoard crash check skipped` line and changes nothing else. macOS finishes writing a report several seconds after the crash. If SpringBoard started around the time the device was held and no report explains that yet, or a report is still incomplete, the command waits for macOS, at most 20 seconds after that start or capture. A Simulator that booted moments ago looks the same and causes the same bounded wait. An interrupt ends the wait: what was already found is still reported, and so is the run's own result. When the work is interrupted, or a later attempt never gets its device, the released attempts are still checked against the reports already on disk, without waiting. Only SpringBoard is watched.
+
 ## Configuration and recovery
 
 [Default config](config/default.json) · [Configurable pool example](config/example.json) · [No-SDK Traditional demo](config/demo.json)
@@ -299,7 +313,7 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q sim_manager tests activate.py install.py
 ```
 
-Tests use isolated temporary state and fake SDK executables. They cover static FIFO/exclusion, parallel private creation, stable identities, private Android data/ports, total time including boot, bounded renewals, checkpoint yielding/requeue, gradual pressure/recovery, owned idle shutdown, crash/watchdog recovery, bootstrap and installation. [Validation report](VALIDATION.md) distinguishes simulated SDK tests from actual host verification. MIT licensed.
+Tests use isolated temporary state and fake SDK executables. They cover static FIFO/exclusion, parallel private creation, stable identities, private Android data/ports, total time including boot, bounded renewals, checkpoint yielding/requeue, gradual pressure/recovery, owned idle shutdown, crash/watchdog recovery, Simulator crash notices, bootstrap and installation. [Validation report](VALIDATION.md) distinguishes simulated SDK tests from actual host verification. MIT licensed.
 
 ## Unity ADB compatibility
 
